@@ -1,5 +1,3 @@
-// ============================================================================
-// 📋 COPY & PASTE THIS ENTIRE FILE INTO YOUR GOOGLE SHEET APPS SCRIPT
 // (Inside Google Sheets: Extensions -> Apps Script)
 // ============================================================================
 
