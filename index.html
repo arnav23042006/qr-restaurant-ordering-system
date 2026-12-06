@@ -1,1 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>QR Digital Menu</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="config.js"></script>
+</head>
+<body class="bg-gray-100 pb-56 font-sans">
 
+  <!-- DEMO MODE BANNER (Only shows if GOOGLE_SCRIPT_URL is not configured yet) -->
+  <div id="demo-banner" class="bg-yellow-100 border-b border-yellow-300 text-yellow-900 text-xs p-2 text-center hidden">
+    ⚠️ <b>Demo Mode Active:</b> Connect your Google Sheet in <code>config.js</code> to enable live Excel prices & Telegram orders.
+  </div>
+
+  <!-- HEADER -->
+  <header class="bg-orange-600 text-white p-4 shadow-md sticky top-0 z-10 flex justify-between items-center">
+    <div>
+      <h1 id="rest-name" class="text-xl font-bold">Restaurant Menu</h1>
+      <p id="rest-tagline" class="text-xs opacity-90">Scan, Select & Order Instantly</p>
+    </div>
+    <div class="bg-white text-orange-600 font-extrabold px-4 py-1.5 rounded-full shadow text-sm">
+      Table #<span id="table-display">1</span>
+    </div>
+  </header>
+
+  <main class="max-w-md mx-auto p-4">
+    <!-- CATEGORY FILTER BAR -->
+    <div id="category-tabs" class="flex space-x-2 overflow-x-auto pb-3 mb-2"></div>
+
+    <!-- LOADING STATE -->
+    <div id="loading" class="text-center py-12 text-gray-600 font-semibold">
+      ⏳ Loading latest menu & rates...
+    </div>
+
+    <!-- MENU ITEMS CONTAINER -->
+    <div id="menu-list" class="space-y-3"></div>
+
+    <!-- CUSTOMER TABLE CUMULATIVE SUMMARY -->
+    <div id="session-summary-box" class="mt-8 bg-white p-4 rounded-xl shadow border border-orange-200 hidden">
+      <div class="flex justify-between items-center border-b pb-2 mb-2">
+        <h2 class="font-bold text-gray-800 text-sm">📊 Your Table's Total Orders</h2>
+        <button onclick="clearTableSession()" class="text-[11px] text-red-500 underline">Clear History</button>
+      </div>
+      <p class="text-xs text-gray-600 mb-2">
+        Total Orders Placed: <span id="session-order-count" class="font-bold text-orange-600">0</span>
+      </p>
+      <div id="session-frequencies" class="text-xs space-y-1 text-gray-700 mb-3"></div>
+      <div class="border-t pt-2 flex justify-between font-bold text-gray-900 text-sm">
+        <span>Cumulative Table Bill:</span>
+        <span id="session-grand-total">0.00</span>
+      </div>
+    </div>
+
+    <!-- COUNTER ADMIN PANEL (Only visible when URL has ?counter=true) -->
+    <div id="counter-panel" class="mt-8 bg-gray-900 text-white p-5 rounded-2xl shadow-xl hidden">
+      <h2 class="text-lg font-bold text-orange-400 mb-1">🖥️ Counter EOD & Stock Control</h2>
+      <p class="text-xs text-gray-300 mb-4">Send a single combined message to Telegram with total orders from all tables and total item frequencies for stock verification.</p>
+      
+      <button onclick="triggerEOD(false)" class="w-full bg-orange-500 hover:bg-orange-600 text-white font-bold py-3 rounded-xl mb-3 text-sm transition">
+        📊 Send Live Stock & Order Summary to Telegram
+      </button>
+
+      <button onclick="triggerEOD(true)" class="w-full bg-red-600 hover:bg-red-700 text-white font-bold py-2.5 rounded-xl text-xs transition">
+        🌙 Send Final End-of-Day Report & Reset Sheet for Tomorrow
+      </button>
+    </div>
+  </main>
+
+  <!-- FLOATING BOTTOM CART & CHECKOUT -->
+  <div id="cart-bar" class="fixed bottom-0 left-0 right-0 bg-white shadow-2xl border-t border-gray-200 p-4 max-w-md mx-auto hidden z-20">
+    <div id="cart-frequency-preview" class="mb-2 max-h-24 overflow-y-auto text-xs text-gray-700 space-y-1"></div>
+
+    <!-- CUSTOMER PHONE NUMBER INPUT -->
+    <div class="mb-3">
+      <input 
+        type="tel" 
+        id="customer-phone" 
+        placeholder="📞 Enter your 10-digit Phone Number *" 
+        maxlength="15"
+        class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-orange-600"
+      />
+    </div>
+
+    <div class="flex justify-between items-center border-t pt-2">
+      <div>
+        <p class="text-xs text-gray-500">Total Items: <span id="total-qty" class="font-bold text-gray-800">0</span></p>
+        <p class="text-lg font-extrabold text-gray-900">
+          Total: <span class="currency-symbol"></span><span id="total-price">0.00</span>
+        </p>
+      </div>
+      <button id="order-btn" onclick="placeOrder()" class="bg-orange-600 text-white px-6 py-3 rounded-xl font-bold shadow-lg hover:bg-orange-700 active:scale-95 transition">
+        Place Order 🚀
+      </button>
+    </div>
+  </div>
+
+  <script>
+    // Apply Branding from config.js
+    document.title = CONFIG.RESTAURANT_NAME + " - QR Menu";
+    document.getElementById('rest-name').innerText = CONFIG.RESTAURANT_NAME;
+    document.getElementById('rest-tagline').innerText = CONFIG.TAGLINE;
+    document.querySelectorAll('.currency-symbol').forEach(el => el.innerText = CONFIG.CURRENCY);
+
+    // Parse URL Parameters (?table=1 or ?counter=true)
+    const urlParams = new URLSearchParams(window.location.search);
+    const tableNumber = urlParams.get('table') || "1";
+    const isCounterMode = urlParams.get('counter') === "true";
+
+    document.getElementById('table-display').innerText = tableNumber;
+    if (isCounterMode) document.getElementById('counter-panel').classList.remove('hidden');
+
+    // Restore Customer Phone & Table Session
+    document.getElementById('customer-phone').value = localStorage.getItem('customer_phone') || "";
+    let sessionData = JSON.parse(localStorage.getItem(`table_${tableNumber}_session`)) || {
+      totalOrdersPlaced: 0,
+      itemFrequencies: {},
+      grandTotal: 0
+    };
+
+    let menuItems = [];
+    let selectedCategory = "All";
+    let cart = {}; // { itemId: frequency }
+
+    // 1. Load Menu (Live from Google Sheet or Fallback to Demo Menu)
+    async function loadMenu() {
+      if (!CONFIG.GOOGLE_SCRIPT_URL) {
+        document.getElementById('demo-banner').classList.remove('hidden');
+        menuItems = CONFIG.DEMO_MENU;
+        document.getElementById('loading').classList.add('hidden');
+        renderCategories();
+        renderMenu();
+        return;
+      }
+
+      try {
+        const res = await fetch(CONFIG.GOOGLE_SCRIPT_URL);
+        menuItems = await res.json();
+        document.getElementById('loading').classList.add('hidden');
+        renderCategories();
+        renderMenu();
+      } catch (err) {
+        document.getElementById('loading').innerText = "⚠️ Failed to load live menu. Using offline backup.";
+        menuItems = CONFIG.DEMO_MENU;
+        renderCategories();
+        renderMenu();
+      }
+    }
+
+    // 2. Render Category Filter Pills
+    function renderCategories() {
+      const categories = ["All", ...new Set(menuItems.map(i => i.category))];
+      const tabContainer = document.getElementById('category-tabs');
+      tabContainer.innerHTML = categories.map(cat => `
+        <button onclick="setCategory('${cat}')" class="px-3 py-1 rounded-full text-xs font-bold whitespace-nowrap transition ${
+          selectedCategory === cat ? 'bg-orange-600 text-white shadow' : 'bg-white text-gray-700 border'
+        }">
+          ${cat}
+        </button>
+      `).join('');
+    }
+
+    function setCategory(cat) {
+      selectedCategory = cat;
+      renderCategories();
+      renderMenu();
+    }
+
+    // 3. Render Menu Items & Cart Frequencies
+    function renderMenu() {
+      const container = document.getElementById('menu-list');
+      const filtered = selectedCategory === "All" 
+        ? menuItems 
+        : menuItems.filter(i => i.category === selectedCategory);
+
+      container.innerHTML = filtered.map(item => {
+        const qty = cart[item.id] || 0;
+        return `
+          <div class="bg-white p-4 rounded-xl shadow-sm flex justify-between items-center border border-gray-100">
+            <div>
+              <span class="text-[10px] uppercase font-bold text-orange-500 bg-orange-50 px-2 py-0.5 rounded">${item.category}</span>
+              <h3 class="font-bold text-gray-800 text-base mt-1">${item.name}</h3>
+              <p class="text-gray-600 font-semibold text-sm">${CONFIG.CURRENCY}${Number(item.price).toFixed(2)}</p>
+            </div>
+            <div class="flex items-center space-x-3 bg-gray-100 px-2 py-1 rounded-lg">
+              <button onclick="updateQty('${item.id}', -1)" class="w-8 h-8 rounded-md bg-white shadow text-gray-800 font-bold text-lg">-</button>
+              <span class="font-bold text-base w-5 text-center">${qty}</span>
+              <button onclick="updateQty('${item.id}', 1)" class="w-8 h-8 rounded-md bg-orange-600 shadow text-white font-bold text-lg">+</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      updateCartUI();
+      renderSessionSummary();
+    }
+
+    function updateQty(id, change) {
+      cart[id] = (cart[id] || 0) + change;
+      if (cart[id] <= 0) delete cart[id];
+      renderMenu();
+    }
+
+    function updateCartUI() {
+      const cartBar = document.getElementById('cart-bar');
+      const preview = document.getElementById('cart-frequency-preview');
+      let totalQty = 0;
+      let totalPrice = 0;
+      let previewHTML = `<p class="font-bold text-gray-800 border-b pb-1">Current Order Frequencies:</p>`;
+
+      for (const [id, freq] of Object.entries(cart)) {
+        const item = menuItems.find(i => String(i.id) === String(id));
+        if (!item) continue;
+        totalQty += freq;
+        totalPrice += item.price * freq;
+        previewHTML += `
+          <div class="flex justify-between">
+            <span>• ${item.name}</span>
+            <span class="font-bold text-orange-600">× ${freq} (${CONFIG.CURRENCY}${(item.price * freq).toFixed(2)})</span>
+          </div>`;
+      }
+
+      if (totalQty > 0) {
+        cartBar.classList.remove('hidden');
+        preview.innerHTML = previewHTML;
+        document.getElementById('total-qty').innerText = totalQty;
+        document.getElementById('total-price').innerText = totalPrice.toFixed(2);
+      } else {
+        cartBar.classList.add('hidden');
+      }
+    }
+
+    // 4. Submit Order to Google Sheet & Telegram
+    async function placeOrder() {
+      const phone = document.getElementById('customer-phone').value.trim();
+      if (!phone || phone.length < 8) {
+        alert("⚠️ Please enter your valid Phone Number before placing the order.");
+        document.getElementById('customer-phone').focus();
+        return;
+      }
+      localStorage.setItem('customer_phone', phone);
+
+      const btn = document.getElementById('order-btn');
+      btn.disabled = true;
+      btn.innerText = "Sending...";
+
+      let orderTotal = 0;
+      let totalQty = 0;
+      let itemFrequencies = {};
+      let itemDetails = {};
+
+      sessionData.totalOrdersPlaced += 1;
+
+      for (const [id, freq] of Object.entries(cart)) {
+        const item = menuItems.find(i => String(i.id) === String(id));
+        if (!item) continue;
+        const subtotal = item.price * freq;
+        orderTotal += subtotal;
+        totalQty += freq;
+        itemFrequencies[item.name] = freq;
+        itemDetails[item.name] = { qty: freq, subtotal: subtotal };
+
+        sessionData.itemFrequencies[item.name] = (sessionData.itemFrequencies[item.name] || 0) + freq;
+      }
+
+      sessionData.grandTotal += orderTotal;
+      localStorage.setItem(`table_${tableNumber}_session`, JSON.stringify(sessionData));
+
+      const payload = {
+        action: "placeOrder",
+        table: tableNumber,
+        phone: phone,
+        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        itemFrequencies: itemFrequencies,
+        itemDetails: itemDetails,
+        totalQty: totalQty,
+        orderTotal: orderTotal,
+        sessionOrderCount: sessionData.totalOrdersPlaced,
+        sessionFrequencies: sessionData.itemFrequencies,
+        sessionGrandTotal: sessionData.grandTotal
+      };
+
+      if (!CONFIG.GOOGLE_SCRIPT_URL) {
+        alert(`🎉 [DEMO MODE] Order Placed for Table #${tableNumber}!\nCustomer Phone: ${phone}\nTotal: ${CONFIG.CURRENCY}${orderTotal.toFixed(2)}`);
+        cart = {};
+        renderMenu();
+        btn.disabled = false;
+        btn.innerText = "Place Order 🚀";
+        return;
+      }
+
+      try {
+        const res = await fetch(CONFIG.GOOGLE_SCRIPT_URL, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify(payload)
+        });
+        const result = await res.json();
+
+        if (result.status === "success") {
+          alert(`✅ Order Sent to Counter!\nTable #${tableNumber} | Total Orders Placed: ${sessionData.totalOrdersPlaced}`);
+          cart = {};
+          renderMenu();
+        } else {
+          alert("❌ Error sending order. Please inform staff.");
+        }
+      } catch (err) {
+        alert("❌ Network error. Please check your connection.");
+      }
+
+      btn.disabled = false;
+      btn.innerText = "Place Order 🚀";
+    }
+
+    // 5. Render Table Session Summary
+    function renderSessionSummary() {
+      const box = document.getElementById('session-summary-box');
+      if (sessionData.totalOrdersPlaced === 0) {
+        box.classList.add('hidden');
+        return;
+      }
+      box.classList.remove('hidden');
+      document.getElementById('session-order-count').innerText = sessionData.totalOrdersPlaced;
+      document.getElementById('session-grand-total').innerText = `${CONFIG.CURRENCY}${sessionData.grandTotal.toFixed(2)}`;
+
+      let freqHTML = "";
+      for (const [name, count] of Object.entries(sessionData.itemFrequencies)) {
+        freqHTML += `<div class="flex justify-between"><span>• ${name}</span><span class="font-bold">× ${count}</span></div>`;
+      }
+      document.getElementById('session-frequencies').innerHTML = freqHTML;
+    }
+
+    function clearTableSession() {
+      localStorage.removeItem(`table_${tableNumber}_session`);
+      sessionData = { totalOrdersPlaced: 0, itemFrequencies: {}, grandTotal: 0 };
+      renderSessionSummary();
+    }
+
+    // 6. Counter End-of-Day (EOD) Combined Stock Verification Report
+    async function triggerEOD(resetAfter) {
+      const pin = prompt("🔒 Enter Counter Admin PIN:");
+      if (pin !== CONFIG.COUNTER_PIN) {
+        alert("❌ Invalid Admin PIN!");
+        return;
+      }
+
+      if (!CONFIG.GOOGLE_SCRIPT_URL) {
+        alert("⚠️ Connect your Google Sheet in config.js first to send EOD reports.");
+        return;
+      }
+
+      try {
+        const res = await fetch(CONFIG.GOOGLE_SCRIPT_URL, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify({ action: "sendEOD", resetAfter: resetAfter })
+        });
+        const result = await res.json();
+
+        if (result.status === "empty") {
+          alert("ℹ️ No orders recorded in the sheet today yet.");
+        } else {
+          alert(`✅ Combined Stock Verification Report (${result.totalOrders} orders) sent to Telegram!`);
+        }
+      } catch (err) {
+        alert("❌ Failed to generate End-of-Day report.");
+      }
+    }
+
+    loadMenu();
+  </script>
+</body>
+</html>
